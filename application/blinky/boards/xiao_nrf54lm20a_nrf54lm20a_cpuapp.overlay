@@ -1,0 +1,48 @@
+/*
+ * Sense overlay: IMU/mic power, PDM, charger, GPIO LEDs.
+ */
+
+&pmic_i2c {
+	sda-gpios = <&gpio1 18 GPIO_ACTIVE_HIGH>;
+	scl-gpios = <&gpio1 17 GPIO_ACTIVE_HIGH>;
+	status = "okay";
+};
+
+&pmic {
+	regulators {
+		imu_vdd: dmic_vdd: LDO1 {
+			regulator-min-microvolt = <3300000>;
+			regulator-max-microvolt = <3300000>;
+			regulator-boot-on;
+		};
+	};
+};
+
+&pmic_charger {
+	status = "okay";
+};
+
+&lsm6ds3tr_c {
+	zephyr,deferred-init;
+};
+
+dmic_dev: &pdm20 {
+	status = "okay";
+};
+
+&uart20 {
+	status = "okay";
+	current-speed = <115200>;
+};
+
+&pwm20 {
+	status = "disabled";
+};
+
+&usbhs {
+	status = "disabled";
+};
+
+&usbhs_wrapper {
+	status = "disabled";
+};
