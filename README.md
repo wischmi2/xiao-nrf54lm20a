@@ -5,9 +5,19 @@ Freestanding nRF Connect SDK project for the Seeed XIAO nRF54LM20A Sense.
 - **NCS version:** v3.3.0 (`C:\ncs\v3.3.0`)
 - **Board target:** `xiao_nrf54lm20a/nrf54lm20a/cpuapp`
 - **Board root:** `platform-seeedboards/zephyr`
-- **App:** `application/blinky` — LSM6DS3TR-C IMU + PDM mic + nPM1300 fuel gauge
+- **Apps:**
+  - `application/blinky` — Sense IMU + PDM mic + nPM1300 fuel gauge
+  - `application/expansion_bringup` — Expansion Base OLED / RTC / buzzer / button / SD
 
-## What the app does
+## Expansion Base bring-up
+
+Seat the XIAO nRF54LM20A Sense on the Seeed Expansion Base, then build/flash
+[`application/expansion_bringup`](application/expansion_bringup/README.md).
+
+That README covers Expansion Base + nPM1300 power paths, OLED UI, button/buzzer,
+build/flash, troubleshooting, and ideas for Grove / SD logging / BLE / low power.
+
+## Sense blinky (on-module sensors)
 
 - Powers Sense rails via `power_en` + nPM1300 LDO1 (3.3 V)
 - Reads accel/gyro every 500 ms

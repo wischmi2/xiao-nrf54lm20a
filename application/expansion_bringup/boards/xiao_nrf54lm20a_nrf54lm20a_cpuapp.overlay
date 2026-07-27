@@ -1,0 +1,137 @@
+/*
+ * Seeed Expansion Base for XIAO — peripherals on XIAO nRF54LM20A Sense.
+ * OLED + RTC on xiao_i2c, user button D1, buzzer D3 (PWM), SD on spi23 CS=D2.
+ * On-module nPM1300 fuel gauge (pmic_i2c remapped like Sense blinky).
+ */
+
+/* Sense nPM1300 I2C pins (board default differs; match blinky overlay) */
+&pmic_i2c {
+	sda-gpios = <&gpio1 18 GPIO_ACTIVE_HIGH>;
+	scl-gpios = <&gpio1 17 GPIO_ACTIVE_HIGH>;
+	status = "okay";
+};
+
+&pmic_charger {
+	status = "okay";
+};
+
+&usbhs {
+	status = "disabled";
+};
+
+&usbhs_wrapper {
+	status = "disabled";
+};
+
+
+/ {
+	chosen {
+		zephyr,display = &ssd1306_128x64;
+		zephyr,rtc = &pcf8563_rtc;
+	};
+
+	buttons {
+		xiao_button1: button_1 {
+			gpios = <&xiao_d 1 (GPIO_PULL_UP | GPIO_ACTIVE_LOW)>;
+			label = "SW1";
+			zephyr,code = <INPUT_KEY_0>;
+		};
+	};
+
+	pwm_leds {
+		compatible = "pwm-leds";
+		buzzer: buzzer {
+			pwms = <&pwm20 0 PWM_MSEC(20) PWM_POLARITY_NORMAL>;
+			status = "okay";
+		};
+	};
+
+	aliases {
+		sw1 = &xiao_button1;
+		buzzer = &buzzer;
+		rtc = &pcf8563_rtc;
+		sdhc0 = &sdhc0;
+	};
+};
+
+&xiao_i2c {
+	status = "okay";
+	zephyr,concat-buf-size = <2048>;
+
+	ssd1306_128x64: ssd1306@3c {
+		compatible = "solomon,ssd1306fb";
+		reg = <0x3c>;
+		status = "okay";
+		width = <128>;
+		height = <64>;
+		segment-offset = <0>;
+		page-offset = <0>;
+		display-offset = <0>;
+		multiplex-ratio = <63>;
+		segment-remap;
+		com-invdir;
+		prechargep = <0x22>;
+	};
+
+	pcf8563_rtc: pcf8563@51 {
+		compatible = "nxp,pcf8563";
+		reg = <0x51>;
+		status = "okay";
+	};
+};
+
+&pwm20 {
+	status = "okay";
+	pinctrl-0 = <&pwm20_buzzer_default>;
+	pinctrl-1 = <&pwm20_buzzer_sleep>;
+	pinctrl-names = "default", "sleep";
+};
+
+&pinctrl {
+	pwm20_buzzer_default: pwm20_buzzer_default {
+		group1 {
+			/* XIAO D3 = P1.29 on nRF54LM20A */
+			psels = <NRF_PSEL(PWM_OUT0, 1, 29)>;
+		};
+	};
+
+	pwm20_buzzer_sleep: pwm20_buzzer_sleep {
+		group1 {
+			psels = <NRF_PSEL(PWM_OUT0, 1, 29)>;
+			low-power-enable;
+		};
+	};
+};
+
+/*
+ * SD card on Expansion Base: CS=D2, SPI via spi23
+ * D8 SCK=P1.4, D9 MISO=P1.5, D10 MOSI=P1.6
+ */
+&spi23 {
+	compatible = "nordic,nrf-spim";
+	status = "okay";
+	cs-gpios = <&xiao_d 2 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
+
+	sdhc0: sdhc@0 {
+		compatible = "zephyr,sdhc-spi-slot";
+		reg = <0>;
+		status = "okay";
+		mmc {
+			compatible = "zephyr,sdmmc-disk";
+			disk-name = "SD";
+			status = "okay";
+		};
+		spi-max-frequency = <24000000>;
+	};
+};
+
+&spi23_default {
+	group1 {
+		psels = <NRF_PSEL(SPIM_SCK, 1, 4)>,
+			<NRF_PSEL(SPIM_MOSI, 1, 6)>;
+	};
+	group2 {
+		psels = <NRF_PSEL(SPIM_MISO, 1, 5)>;
+		bias-pull-up;
+	};
+};
