@@ -1,7 +1,7 @@
 /*
  * Seeed Expansion Base for XIAO — peripherals on XIAO nRF54LM20A Sense.
  * OLED + RTC on xiao_i2c, user button D1, buzzer D3 (PWM), SD on spi23 CS=D2.
- * On-module nPM1300 fuel gauge (pmic_i2c remapped like Sense blinky).
+ * On-module nPM1300 fuel gauge + LSM6DS3TR-C IMU (power rails like Sense blinky).
  */
 
 /* Sense nPM1300 I2C pins (board default differs; match blinky overlay) */
@@ -11,8 +11,22 @@
 	status = "okay";
 };
 
+&pmic {
+	regulators {
+		imu_vdd: dmic_vdd: LDO1 {
+			regulator-min-microvolt = <3300000>;
+			regulator-max-microvolt = <3300000>;
+			regulator-boot-on;
+		};
+	};
+};
+
 &pmic_charger {
 	status = "okay";
+};
+
+&lsm6ds3tr_c {
+	zephyr,deferred-init;
 };
 
 &usbhs {

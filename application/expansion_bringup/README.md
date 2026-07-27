@@ -2,7 +2,8 @@
 
 NCS/Zephyr app for a **Seeed XIAO nRF54LM20A Sense** seated on the **Expansion Base for XIAO**.
 
-It exercises Expansion Base peripherals plus the on-module **nPM1300** fuel gauge, and shows status on the OLED.
+It exercises Expansion Base peripherals plus the on-module **nPM1300** fuel gauge and
+**LSM6DS3TR-C** IMU, and shows status (including accel/gyro every 5 s) on the OLED.
 
 | Stack | Value |
 |---|---|
@@ -28,7 +29,7 @@ It exercises Expansion Base peripherals plus the on-module **nPM1300** fuel gaug
 | Button | Location | Function |
 |---|---|---|
 | **RESET** | Closer to **USB-C** | Hardware reset (boot chirp only) |
-| **User** | Closer to **battery / LiPo** area | Hold → **buzzer on**; release → off |
+| **User** | Closer to **battery / LiPo** area | **Short press** → next OLED page; **hold** → buzzer |
 
 ---
 
@@ -42,6 +43,7 @@ It exercises Expansion Base peripherals plus the on-module **nPM1300** fuel gaug
 | User button | Expansion Base | **D1** (active low) | Hold to buzz |
 | MicroSD | Expansion Base | SPI (`spi23`), CS **D2** | Writes `/SD:/bringup.txt` |
 | **nPM1300** charger / gauge | **On XIAO Sense** | `pmic_i2c` (P1.18/P1.17) | V, I, T, SoC, VBUS, charge mode, TTE/TTF |
+| **LSM6DS3TR-C** IMU | **On XIAO Sense** | I2C30 @ `0x6A` | Accel/gyro on OLED every 5 s |
 
 Pin map (XIAO header → nRF54LM20A):
 
@@ -82,18 +84,18 @@ SoC / TTE / TTF use Nordic’s fuel-gauge library and `src/battery_model.inc` (s
 
 ---
 
-## OLED layout
+## OLED pages
 
-| Row | Content |
+Zephyr’s default CFB font is **10×16**, so a 128×64 OLED only shows **4 rows**. Accel/gyro
+are on their own pages — **short-press the user button** to cycle:
+
+| Page | Content |
 |---|---|
-| 0 | `nRF54 Expand` |
-| 1 | RTC `HH:MM:SS` |
-| 2 | Voltage + SoC |
-| 3 | Current/temp, or `VBUS pwr` / `no IBAT` |
-| 4 | `USB`/`BAT`, charge mode (`idle`/`CC`/`CV`/`trk`/`full`), TTE/TTF |
-| 5 | SD status |
-| 6 | OLED / RTC / buzzer self-test |
-| 7 | `Btn=hold` or `Btn=BUZZ` while held |
+| **Status** | Title, RTC time, voltage/SoC, `USB`/`BAT` + charge mode |
+| **Accel** | X/Y/Z in m/s² (sample every **5 s**) |
+| **Gyro** | X/Y/Z in rad/s (sample every **5 s**) |
+
+Hold the user button for the buzzer (unchanged).
 
 ---
 

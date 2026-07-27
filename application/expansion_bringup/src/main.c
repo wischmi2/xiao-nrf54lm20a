@@ -5,6 +5,7 @@
 #include <zephyr/drivers/display.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/drivers/pwm.h>
+#include <zephyr/drivers/regulator.h>
 #include <zephyr/drivers/rtc.h>
 #include <zephyr/drivers/sensor.h>
 #include <zephyr/drivers/sensor/npm13xx_charger.h>
@@ -24,7 +25,21 @@ LOG_MODULE_REGISTER(bringup, LOG_LEVEL_INF);
 #define SW1_NODE     DT_ALIAS(sw1)
 #define BUZZER_NODE  DT_ALIAS(buzzer)
 #define RTC_NODE     DT_ALIAS(rtc)
+#define IMU_NODE     DT_ALIAS(imu0)
 #define CHARGER_NODE DT_NODELABEL(pmic_charger)
+
+#define LOOP_MS           50
+#define IMU_PERIOD_MS     5000
+#define IMU_LOOP_DIV      (IMU_PERIOD_MS / LOOP_MS)
+#define BATT_LOOP_DIV     (1000 / LOOP_MS)
+#define BTN_LONG_MS       400
+
+enum oled_page {
+	PAGE_STATUS = 0,
+	PAGE_ACCEL,
+	PAGE_GYRO,
+	PAGE_COUNT,
+};
 
 #if !DT_NODE_HAS_STATUS(SW1_NODE, okay)
 #error "sw1 alias missing — Expansion Base user button (D1)"
@@ -52,6 +67,14 @@ static const struct gpio_dt_spec button = GPIO_DT_SPEC_GET(SW1_NODE, gpios);
 static const struct pwm_dt_spec buzzer = PWM_DT_SPEC_GET(BUZZER_NODE);
 static const struct device *rtc_dev = DEVICE_DT_GET(RTC_NODE);
 static const struct device *charger = DEVICE_DT_GET(CHARGER_NODE);
+static const struct device *imu_dev = DEVICE_DT_GET(IMU_NODE);
+
+#if DT_NODE_EXISTS(DT_NODELABEL(power_en))
+static const struct device *const power_en_dev = DEVICE_DT_GET(DT_NODELABEL(power_en));
+#endif
+#if DT_NODE_EXISTS(DT_NODELABEL(imu_vdd))
+static const struct device *const imu_vdd_dev = DEVICE_DT_GET(DT_NODELABEL(imu_vdd));
+#endif
 
 #if defined(CONFIG_FAT_FILESYSTEM_ELM)
 static FATFS fat_fs;
@@ -69,17 +92,22 @@ struct bringup_flags {
 	bool button;
 	bool sd;
 	bool batt;
+	bool imu;
+};
+
+struct imu_sample {
+	double ax, ay, az;
+	double gx, gy, gz;
+	bool valid;
 };
 
 static const struct device *display_dev;
 static uint8_t font_w;
 static uint8_t font_h;
+static uint8_t oled_rows;
+static uint8_t oled_cols;
 static char sd_status[24] = "SD: ?";
-
-static const char *passfail(bool ok)
-{
-	return ok ? "OK" : "FAIL";
-}
+static uint8_t ui_page = PAGE_STATUS;
 
 static bool vbus_present(const struct device *dev)
 {
@@ -175,94 +203,196 @@ static int oled_init(void)
 	}
 
 	cfb_set_kerning(display_dev, 0);
-	LOG_INF("OLED ready (%ux%u font)", font_w, font_h);
+	/* Default Zephyr CFB fonts are 10x16 / 15x24 / 20x32 — typically 4 rows on 64px OLED */
+	oled_rows = (font_h > 0) ? (uint8_t)(64 / font_h) : 4;
+	oled_cols = (font_w > 0) ? (uint8_t)(128 / font_w) : 12;
+	if (oled_rows < 2) {
+		oled_rows = 2;
+	}
+	LOG_INF("OLED ready (%ux%u font, %u cols x %u rows)", font_w, font_h, oled_cols,
+		oled_rows);
 	return 0;
 }
 
 static void oled_print(int row, int col, const char *text)
 {
-	if (!display_dev || !text) {
+	if (!display_dev || !text || row < 0 || row >= oled_rows) {
 		return;
 	}
 	cfb_print(display_dev, text, col * font_w, row * font_h);
 }
 
-static void format_tte_ttf(char *buf, size_t len, float seconds)
-{
-	if (seconds < 0.f || seconds > (100.f * 3600.f)) {
-		snprintk(buf, len, "--");
-		return;
-	}
-	int mins = (int)(seconds / 60.f);
-
-	if (mins >= 60) {
-		snprintk(buf, len, "%dh%02d", mins / 60, mins % 60);
-	} else {
-		snprintk(buf, len, "%dm", mins);
-	}
-}
-
 static void oled_render(const struct bringup_flags *f, const struct rtc_time *tm, bool btn,
-			const struct fuel_gauge_sample *batt)
+			const struct fuel_gauge_sample *batt, const struct imu_sample *imu)
 {
 	char line[22];
-	char tte[8];
-	char ttf[8];
 
 	if (!display_dev) {
 		return;
 	}
 
 	cfb_framebuffer_clear(display_dev, false);
-	oled_print(0, 0, "nRF54 Expand");
 
-	if (f->rtc && tm) {
-		snprintk(line, sizeof(line), "%02d:%02d:%02d",
-			 tm->tm_hour, tm->tm_min, tm->tm_sec);
-		oled_print(1, 0, line);
-	} else {
-		oled_print(1, 0, "--:--:--");
-	}
-
-	if (f->batt && batt) {
-		int mv = (int)(batt->voltage * 1000.f + 0.5f);
-		int soc = (int)(batt->soc + 0.5f);
-		int ma = (int)(batt->current * 1000.f);
-		int tc = (int)(batt->temp_c + (batt->temp_c >= 0 ? 0.5f : -0.5f));
-		bool ibat_near_zero = (ma > -5) && (ma < 5);
-
-		snprintk(line, sizeof(line), "%d.%02dV %3d%%", mv / 1000, (mv % 1000) / 10, soc);
-		oled_print(2, 0, line);
-
-		if (batt->vbus && ibat_near_zero) {
-			/* On VBUS, IBAT is often ~0 — not a dead cell */
-			snprintk(line, sizeof(line), "VBUS pwr %dC", tc);
-		} else if (!batt->vbus && ibat_near_zero) {
-			/* No USB and no IBAT → cell likely not on XIAO BAT pads */
-			snprintk(line, sizeof(line), "no IBAT %dC", tc);
+	switch (ui_page) {
+	case PAGE_STATUS:
+		oled_print(0, 0, "nRF54 Expand");
+		if (f->rtc && tm) {
+			snprintk(line, sizeof(line), "%02d:%02d:%02d",
+				 tm->tm_hour, tm->tm_min, tm->tm_sec);
+			oled_print(1, 0, line);
 		} else {
-			snprintk(line, sizeof(line), "%+dmA %dC", ma, tc);
+			oled_print(1, 0, "--:--:--");
 		}
-		oled_print(3, 0, line);
+		if (f->batt && batt) {
+			int mv = (int)(batt->voltage * 1000.f + 0.5f);
+			int soc = (int)(batt->soc + 0.5f);
 
-		format_tte_ttf(tte, sizeof(tte), batt->tte_s);
-		format_tte_ttf(ttf, sizeof(ttf), batt->ttf_s);
-		snprintk(line, sizeof(line), "%s %s E%s F%s",
-			 batt->vbus ? "USB" : "BAT", chg_mode_str(batt->chg_status), tte, ttf);
-		oled_print(4, 0, line);
-	} else {
-		oled_print(2, 0, "Batt: ----");
-		oled_print(3, 0, "use XIAO BAT");
-		oled_print(4, 0, "");
+			snprintk(line, sizeof(line), "%d.%02dV %3d%%",
+				 mv / 1000, (mv % 1000) / 10, soc);
+			oled_print(2, 0, line);
+			if (oled_rows >= 4) {
+				snprintk(line, sizeof(line), "%s %s",
+					 batt->vbus ? "USB" : "BAT",
+					 chg_mode_str(batt->chg_status));
+				oled_print(3, 0, line);
+			}
+		} else {
+			oled_print(2, 0, "Batt: ----");
+			if (oled_rows >= 4) {
+				oled_print(3, 0, "tap> Accel");
+			}
+		}
+		break;
+
+	case PAGE_ACCEL:
+		oled_print(0, 0, "Accel m/s2");
+		if (f->imu && imu && imu->valid) {
+			snprintk(line, sizeof(line), "X%+6.2f", imu->ax);
+			oled_print(1, 0, line);
+			snprintk(line, sizeof(line), "Y%+6.2f", imu->ay);
+			oled_print(2, 0, line);
+			if (oled_rows >= 4) {
+				snprintk(line, sizeof(line), "Z%+6.2f", imu->az);
+				oled_print(3, 0, line);
+			}
+		} else {
+			oled_print(1, 0, "X ----");
+			oled_print(2, 0, "Y ----");
+			if (oled_rows >= 4) {
+				oled_print(3, 0, "Z ----");
+			}
+		}
+		break;
+
+	case PAGE_GYRO:
+		oled_print(0, 0, "Gyro rad/s");
+		if (f->imu && imu && imu->valid) {
+			snprintk(line, sizeof(line), "X%+6.2f", imu->gx);
+			oled_print(1, 0, line);
+			snprintk(line, sizeof(line), "Y%+6.2f", imu->gy);
+			oled_print(2, 0, line);
+			if (oled_rows >= 4) {
+				snprintk(line, sizeof(line), "Z%+6.2f", imu->gz);
+				oled_print(3, 0, line);
+			}
+		} else {
+			oled_print(1, 0, "X ----");
+			oled_print(2, 0, "Y ----");
+			if (oled_rows >= 4) {
+				oled_print(3, 0, "Z ----");
+			}
+		}
+		break;
+
+	default:
+		break;
 	}
 
-	oled_print(5, 0, sd_status);
-	snprintk(line, sizeof(line), "O%s R%s B%s",
-		 passfail(f->oled), passfail(f->rtc), passfail(f->buzzer));
-	oled_print(6, 0, line);
-	snprintk(line, sizeof(line), "Btn=%s", btn ? "BUZZ" : "hold");
-	oled_print(7, 0, line);
+	ARG_UNUSED(btn);
 	cfb_framebuffer_finalize(display_dev);
+}
+
+static int enable_sensor_power(void)
+{
+	int ret = 0;
+
+#if DT_NODE_EXISTS(DT_NODELABEL(power_en))
+	if (!device_is_ready(power_en_dev)) {
+		LOG_ERR("power_en not ready");
+		return -ENODEV;
+	}
+	ret = regulator_enable(power_en_dev);
+	if (ret < 0 && ret != -EALREADY) {
+		LOG_ERR("power_en enable failed: %d", ret);
+		return ret;
+	}
+#endif
+
+#if DT_NODE_EXISTS(DT_NODELABEL(imu_vdd))
+	if (!device_is_ready(imu_vdd_dev)) {
+		LOG_ERR("imu_vdd not ready");
+		return -ENODEV;
+	}
+	ret = regulator_enable(imu_vdd_dev);
+	if (ret < 0 && ret != -EALREADY) {
+		LOG_ERR("imu_vdd enable failed: %d", ret);
+		return ret;
+	}
+#endif
+
+	k_msleep(20);
+	return 0;
+}
+
+static int init_imu(void)
+{
+	int ret;
+
+	if (!device_is_ready(imu_dev)) {
+		LOG_ERR("IMU not ready");
+		return -ENODEV;
+	}
+
+	ret = device_init(imu_dev);
+	if (ret < 0 && ret != -EALREADY) {
+		LOG_ERR("IMU init failed: %d", ret);
+		return ret;
+	}
+
+	LOG_INF("IMU ready (sample every %d s)", IMU_PERIOD_MS / 1000);
+	return 0;
+}
+
+static void read_imu(struct imu_sample *out)
+{
+	struct sensor_value accel[3];
+	struct sensor_value gyro[3];
+	int ret;
+
+	out->valid = false;
+
+	ret = sensor_sample_fetch(imu_dev);
+	if (ret) {
+		LOG_WRN("IMU fetch failed (%d)", ret);
+		return;
+	}
+
+	if (sensor_channel_get(imu_dev, SENSOR_CHAN_ACCEL_XYZ, accel) ||
+	    sensor_channel_get(imu_dev, SENSOR_CHAN_GYRO_XYZ, gyro)) {
+		LOG_WRN("IMU channel get failed");
+		return;
+	}
+
+	out->ax = sensor_value_to_double(&accel[0]);
+	out->ay = sensor_value_to_double(&accel[1]);
+	out->az = sensor_value_to_double(&accel[2]);
+	out->gx = sensor_value_to_double(&gyro[0]);
+	out->gy = sensor_value_to_double(&gyro[1]);
+	out->gz = sensor_value_to_double(&gyro[2]);
+	out->valid = true;
+
+	LOG_INF("IMU a[%.2f %.2f %.2f] g[%.2f %.2f %.2f]",
+		out->ax, out->ay, out->az, out->gx, out->gy, out->gz);
 }
 
 static int rtc_init_time(void)
@@ -369,8 +499,10 @@ int main(void)
 {
 	struct bringup_flags flags = {0};
 	struct fuel_gauge_sample batt = {0};
+	struct imu_sample imu = {0};
 	bool buzz_on = false;
 	int batt_div = 0;
+	int imu_div = 0;
 
 	LOG_INF("XIAO nRF54LM20A Expansion Base bring-up");
 
@@ -394,10 +526,17 @@ int main(void)
 		LOG_ERR("nPM1300 fuel gauge not ready");
 	}
 
+	if (enable_sensor_power() == 0 && init_imu() == 0) {
+		flags.imu = true;
+		read_imu(&imu);
+	} else {
+		LOG_WRN("IMU unavailable");
+	}
+
 	flags.sd = (sd_smoke_test() == 0);
 
 	if (flags.oled) {
-		oled_render(&flags, NULL, false, flags.batt ? &batt : NULL);
+		oled_render(&flags, NULL, false, flags.batt ? &batt : NULL, &imu);
 	}
 
 	if (flags.buzzer) {
@@ -406,12 +545,16 @@ int main(void)
 		buzzer_beep(1500, 120);
 	}
 
-	LOG_INF("Self-test: OLED=%d RTC=%d BUZ=%d BTN=%d SD=%d BATT=%d",
-		flags.oled, flags.rtc, flags.buzzer, flags.button, flags.sd, flags.batt);
+	LOG_INF("Self-test: OLED=%d RTC=%d BUZ=%d BTN=%d SD=%d BATT=%d IMU=%d",
+		flags.oled, flags.rtc, flags.buzzer, flags.button, flags.sd, flags.batt,
+		flags.imu);
+	LOG_INF("UI: short-press user button = next page (Status/Accel/Gyro); hold = buzzer");
 
 	while (1) {
 		struct rtc_time tm = {0};
 		bool pressed = false;
+		static bool prev_pressed;
+		static int64_t press_start_ms;
 
 		if (flags.rtc) {
 			rtc_get_time(rtc_dev, &tm);
@@ -419,28 +562,47 @@ int main(void)
 		if (flags.button) {
 			pressed = gpio_pin_get_dt(&button) != 0;
 		}
-		/* Hold user button → continuous buzzer; release → off */
-		if (flags.buzzer) {
-			if (pressed && !buzz_on) {
-				(void)buzzer_set(2000, true);
-				buzz_on = true;
-			} else if (!pressed && buzz_on) {
-				(void)buzzer_set(2000, false);
+
+		/* Short press → next OLED page; hold → buzzer */
+		if (pressed && !prev_pressed) {
+			press_start_ms = k_uptime_get();
+		}
+		if (pressed && flags.buzzer && !buzz_on &&
+		    (k_uptime_get() - press_start_ms) >= BTN_LONG_MS) {
+			(void)buzzer_set(2000, true);
+			buzz_on = true;
+		}
+		if (!pressed && prev_pressed) {
+			int64_t held = k_uptime_get() - press_start_ms;
+
+			if (buzz_on) {
+				if (flags.buzzer) {
+					(void)buzzer_set(2000, false);
+				}
 				buzz_on = false;
+			} else if (held < BTN_LONG_MS) {
+				ui_page = (ui_page + 1) % PAGE_COUNT;
+				LOG_INF("OLED page %u", ui_page);
 			}
 		}
+		prev_pressed = pressed;
 
-		/* Fuel gauge ~1 Hz; UI refresh ~5 Hz */
-		if (flags.batt && (batt_div++ % 5) == 0) {
+		/* Fuel gauge ~1 Hz */
+		if (flags.batt && (batt_div++ % BATT_LOOP_DIV) == 0) {
 			(void)fuel_gauge_update(charger, vbus_present(charger), &batt);
+		}
+
+		/* Accel/gyro every 5 s */
+		if (flags.imu && (imu_div++ % IMU_LOOP_DIV) == 0) {
+			read_imu(&imu);
 		}
 
 		if (flags.oled) {
 			oled_render(&flags, flags.rtc ? &tm : NULL, pressed,
-				    flags.batt ? &batt : NULL);
+				    flags.batt ? &batt : NULL, &imu);
 		}
 
-		k_msleep(50);
+		k_msleep(LOOP_MS);
 	}
 
 	return 0;
